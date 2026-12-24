@@ -253,6 +253,7 @@ function authError(m: string) {
   if (/seconds/i.test(m)) return tx("Even geduld: probeer het over een minuut opnieuw.", "Please wait a minute and try again.");
   if (/already registered|already exists/i.test(m)) return tx("Aanmelden lukt niet met dit adres. Heb je al een account? Log in of herstel je wachtwoord.", "Can't sign up with this address. Already have an account? Sign in or reset your password.");
   if (/invalid login/i.test(m)) return tx("Onjuist e-mailadres of wachtwoord.", "Wrong email or password.");
+  if (/captcha/i.test(m)) return tx("De robotcontrole is mislukt of verlopen. Probeer het opnieuw.", "The robot check failed or expired. Please try again.");
   return m;
 }
 const authRedirect = () => window.location.origin + (process.env.NEXT_PUBLIC_BASE_PATH ?? "") + "/";
@@ -280,18 +281,19 @@ export const actions = {
     return "Account created";
   },
   /** Resend the sign-up confirmation email. Same answer whether or not the address exists. */
-  async resendConfirmation(email: string) {
+  async resendConfirmation(email: string, captchaToken?: string) {
     const sb = getSupabase();
     const sent = "✉️ " + tx("Als dit adres nog niet bevestigd is, sturen we een nieuwe bevestigingslink. Kijk ook in spam.", "If this address still needs confirming, we've sent a new confirmation link. Check spam too.");
     if (!sb) return sent;
-    const { error } = await sb.auth.resend({ type: "signup", email: email.trim(), options: { emailRedirectTo: authRedirect() } });
+    const { error } = await sb.auth.resend({ type: "signup", email: email.trim(), options: { emailRedirectTo: authRedirect(), ...(captchaToken ? { captchaToken } : {}) } });
+    if (error && /captcha/i.test(error.message)) throw new Error(authError(error.message));
     if (error && /rate limit|seconds|too many/i.test(error.message)) throw new Error(/seconds/i.test(error.message) ? tx("Even geduld: je kunt over een minuut opnieuw een link aanvragen.", "Please wait: you can request a new link in a minute.") : authError(error.message));
     return sent;
   },
-  async magicLink(email: string) {
+  async magicLink(email: string, captchaToken?: string) {
     const sb = getSupabase();
     if (!sb) { set((s) => ({ ...s, signedIn: email || "email" })); return "Signed in (mock)"; }
-    const { error } = await sb.auth.signInWithOtp({ email, options: { emailRedirectTo: authRedirect() } });
+    const { error } = await sb.auth.signInWithOtp({ email, options: { emailRedirectTo: authRedirect(), ...(captchaToken ? { captchaToken } : {}) } });
     if (error) throw new Error(authError(error.message));
     return "✉️ " + tx("Kijk in je e-mail voor een inloglink", "Check your email for a login link");
   },
@@ -303,11 +305,12 @@ export const actions = {
     return "Redirecting…";
   },
   /** Always answers the same way, whether or not the address has an account (no user enumeration). */
-  async resetPassword(email: string) {
+  async resetPassword(email: string, captchaToken?: string) {
     const sb = getSupabase();
     const sent = "✉️ " + tx("Als er een account bij dit adres hoort, sturen we een link om je wachtwoord te herstellen. Kijk ook in spam.", "If an account exists for this address, we've emailed a link to reset your password. Check spam too.");
     if (!sb) return sent;
-    const { error } = await sb.auth.resetPasswordForEmail(email.trim(), { redirectTo: authRedirect() });
+    const { error } = await sb.auth.resetPasswordForEmail(email.trim(), { redirectTo: authRedirect(), ...(captchaToken ? { captchaToken } : {}) });
+    if (error && /captcha/i.test(error.message)) throw new Error(authError(error.message));
     if (error && /rate limit|seconds/i.test(error.message)) throw new Error(authError(error.message));
     return sent;
   },
@@ -315,7 +318,7 @@ export const actions = {
    * currentPassword is omitted only for a recovery-link session (the user has no current password to give).
    * Otherwise we re-check it ourselves: GoTrue skips current_password when the session came from an email link (amr "otp").
    */
-  async updatePassword(password: string, currentPassword?: string) {
+  async updatePassword(password: string, currentPassword?: string, captchaToken?: string) {
     const sb = getSupabase();
     { const p = passwordProblem(password); if (p) throw new Error(p); }
     if (!sb) return tx("Wachtwoord gewijzigd", "Password changed");
@@ -323,8 +326,10 @@ export const actions = {
       const { data: { user }, error: userErr } = await sb.auth.getUser();
       const email = user?.email;
       if (userErr || !email) throw new Error(tx("Log voor de zekerheid opnieuw in en probeer het dan nog eens.", "For your security, please sign in again and then try again."));
-      const { error: reauthErr } = await sb.auth.signInWithPassword({ email, password: currentPassword });
+      // Password grant is captcha-protected when Attack protection is on.
+      const { error: reauthErr } = await sb.auth.signInWithPassword({ email, password: currentPassword, options: captchaToken ? { captchaToken } : undefined });
       if (reauthErr) {
+        if (/captcha/i.test(reauthErr.message)) throw new Error(authError(reauthErr.message));
         if (/rate limit|seconds|too many/i.test(reauthErr.message)) throw new Error(authError(reauthErr.message));
         throw new Error(tx("Je huidige wachtwoord klopt niet.", "Your current password is incorrect."));
       }

@@ -5,13 +5,13 @@ import { T } from "@/components/LangToggle";
 import { Footer } from "@/components/Footer";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, Card, Header } from "@/components/ui";
 import { act } from "@/lib/act";
 import { hasSupabase } from "@/lib/supabase";
 import { safeNext } from "@/lib/safeNext";
 import { actions, passwordProblem, useStore } from "@/lib/store";
-import { Captcha } from "@/components/Captcha";
+import { Captcha, type CaptchaHandle } from "@/components/Captcha";
 import { captchaEnabled } from "@/lib/captcha";
 
 export default function LoginPage() {
@@ -29,7 +29,12 @@ export default function LoginPage() {
   const [unconfirmed, setUnconfirmed] = useState(false);
   const [providers, setProviders] = useState<{ google?: boolean; apple?: boolean }>({});
   const [captchaToken, setCaptchaToken] = useState<string | null>(null);
+  const captchaRef = useRef<CaptchaHandle>(null);
   const needCaptcha = captchaEnabled();
+  const captchaMissing = needCaptcha && !captchaToken;
+  const token = captchaToken ?? undefined;
+  const clearCaptcha = () => { setCaptchaToken(null); captchaRef.current?.reset(); };
+  const switchMode = (next: "main" | "forgot" | "forgotEmail") => { setCaptchaToken(null); setMode(next); };
   useEffect(() => {
     const url = process.env.NEXT_PUBLIC_SUPABASE_URL, key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
     if (!hasSupabase || !url || !key) return;
@@ -49,7 +54,8 @@ export default function LoginPage() {
       <input className={input} placeholder={tx("Herhaal wachtwoord", "Repeat password")} aria-label={tx("Herhaal wachtwoord", "Repeat password")} type="password" autoComplete="new-password" value={newPw2} onChange={(e) => setNewPw2(e.target.value)} />
       {newPwProblem && <p className="mb-2 text-xs text-muted">{newPwProblem}</p>}
       {newPw2 && newPw !== newPw2 && <p className="mb-2 text-sm text-[#c40000]">{tx("De wachtwoorden zijn niet gelijk.", "Passwords don't match.")}</p>}
-      <Button disabled={busy || !pwOk} onClick={() => go(actions.updatePassword(newPw, reset ? undefined : curPw), () => { setNewPw(""); setNewPw2(""); setCurPw(""); if (reset) { setReset(false); window.history.replaceState(null, "", window.location.pathname); } })}>{tx("Wachtwoord opslaan", "Save password")}</Button>
+      {!reset && <Captcha ref={captchaRef} onToken={setCaptchaToken} />}
+      <Button disabled={busy || !pwOk || (!reset && captchaMissing)} onClick={() => go(actions.updatePassword(newPw, reset ? undefined : curPw, reset ? undefined : token), () => { setNewPw(""); setNewPw2(""); setCurPw(""); if (reset) { setReset(false); window.history.replaceState(null, "", window.location.pathname); } })}>{tx("Wachtwoord opslaan", "Save password")}</Button>
     </Card>
   );
 
@@ -57,6 +63,8 @@ export default function LoginPage() {
     setBusy(true);
     const msg = await act(p, (m) => m);
     setBusy(false);
+    // Turnstile tokens are single-use; always mint a fresh one for the next attempt.
+    clearCaptcha();
     if (msg) then?.(msg);
   }
   const afterAuth = (m: string) => { if (!m.startsWith("✉️")) goNext(); };
@@ -92,8 +100,9 @@ export default function LoginPage() {
               <p className="mb-1 text-sm">{tx("We hebben een bevestigingslink gestuurd naar", "We've sent a confirmation link to")} <b className="break-all">{sentTo}</b>.</p>
               <p className="mb-3 text-sm text-muted">{tx("Klik op de link om je account te activeren; daarna ben je meteen ingelogd. Niets ontvangen? Kijk in je spammap of stuur hem opnieuw.", "Click the link to activate your account; you'll be signed in right away. Nothing arrived? Check your spam folder or send it again.")}</p>
             </div>
-            <Button data-testid="resend-confirmation" variant="ghost" disabled={busy} onClick={() => go(actions.resendConfirmation(sentTo))}>{tx("Stuur de link opnieuw", "Resend the link")}</Button>
-            <button className="mt-3 w-full text-center text-sm font-semibold text-brand" onClick={() => { setSentTo(null); setMode("main"); }}>{tx("Terug naar inloggen", "Back to sign in")}</button>
+            <Captcha ref={captchaRef} onToken={setCaptchaToken} />
+            <Button data-testid="resend-confirmation" variant="ghost" disabled={busy || captchaMissing} onClick={() => go(actions.resendConfirmation(sentTo, token))}>{tx("Stuur de link opnieuw", "Resend the link")}</Button>
+            <button className="mt-3 w-full text-center text-sm font-semibold text-brand" onClick={() => { setCaptchaToken(null); setSentTo(null); setMode("main"); }}>{tx("Terug naar inloggen", "Back to sign in")}</button>
           </Card>
           <Footer />
         </main>
@@ -110,25 +119,26 @@ export default function LoginPage() {
         <Card>
           <input className={input} placeholder={tx("jij@voorbeeld.nl", "you@example.com")} aria-label={tx("E-mailadres", "Email address")} type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} />
           {mode === "main" && <><input className={input} placeholder={tx("Wachtwoord", "Password")} aria-label={tx("Wachtwoord", "Password")} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
-          <Captcha onToken={setCaptchaToken} />
-          <Button disabled={busy || !email || !password || (needCaptcha && !captchaToken)} onClick={() => { setUnconfirmed(false); go(actions.signInWithPassword(email, password, captchaToken ?? undefined).catch((e: Error) => { if (/bevestig eerst|confirm your email/i.test(e.message)) setUnconfirmed(true); throw e; }), afterAuth); }}><T nl="Inloggen" en="Sign in" /></Button>
-          <Button variant="ghost" disabled={busy || !email || !!passwordProblem(password) || (needCaptcha && !captchaToken)} onClick={() => go(actions.signUp(email, password, captchaToken ?? undefined), (m) => { if (m.startsWith("✉️")) { setSentTo(email.trim()); setPassword(""); } else goNext(); })}>{tx("Account aanmaken", "Create account")}</Button>
+          <Captcha ref={captchaRef} onToken={setCaptchaToken} />
+          <Button disabled={busy || !email || !password || captchaMissing} onClick={() => { setUnconfirmed(false); go(actions.signInWithPassword(email, password, token).catch((e: Error) => { if (/bevestig eerst|confirm your email/i.test(e.message)) setUnconfirmed(true); throw e; }), afterAuth); }}><T nl="Inloggen" en="Sign in" /></Button>
+          <Button variant="ghost" disabled={busy || !email || !!passwordProblem(password) || captchaMissing} onClick={() => go(actions.signUp(email, password, token), (m) => { if (m.startsWith("✉️")) { setSentTo(email.trim()); setPassword(""); } else goNext(); })}>{tx("Account aanmaken", "Create account")}</Button>
           {unconfirmed && <div data-testid="unconfirmed" className="mb-2 rounded-xl border border-gold bg-gold-soft p-3 text-sm">
             <p className="mb-2">{tx("Je e-mailadres is nog niet bevestigd. Open de link in de e-mail die we je stuurden (kijk ook in spam).", "Your email address isn't confirmed yet. Open the link in the email we sent you (check spam too).")}</p>
-            <button data-testid="resend-confirmation" className="font-semibold text-brand disabled:opacity-50" disabled={busy} onClick={() => go(actions.resendConfirmation(email))}>{tx("Stuur de bevestigingsmail opnieuw", "Resend confirmation email")}</button>
+            <button data-testid="resend-confirmation" className="font-semibold text-brand disabled:opacity-50" disabled={busy || captchaMissing} onClick={() => go(actions.resendConfirmation(email, token))}>{tx("Stuur de bevestigingsmail opnieuw", "Resend confirmation email")}</button>
           </div>}
           {password.length > 0 && passwordProblem(password) && <p className="mb-2 text-xs text-muted">{tx("Nieuw account: ", "New account: ")}{passwordProblem(password)}</p>}
-          <button className="mt-3 w-full text-center text-sm font-semibold text-brand disabled:opacity-50" disabled={busy || !email} onClick={() => go(actions.magicLink(email), afterAuth)}>
+          <button className="mt-3 w-full text-center text-sm font-semibold text-brand disabled:opacity-50" disabled={busy || !email || captchaMissing} onClick={() => go(actions.magicLink(email, token), afterAuth)}>
             <Mail size={16} className="mr-1.5 inline" aria-hidden />{tx("Stuur me liever een inloglink", "Email me a magic link instead")}
           </button>
           <div className="mt-3 flex justify-between text-sm">
-            <button data-testid="forgot-password" className="font-semibold text-brand" onClick={() => setMode("forgot")}>{tx("Wachtwoord vergeten?", "Forgot password?")}</button>
-            <button data-testid="forgot-email" className="font-semibold text-brand" onClick={() => setMode("forgotEmail")}>{tx("E-mailadres vergeten?", "Forgot your email?")}</button>
+            <button data-testid="forgot-password" className="font-semibold text-brand" onClick={() => switchMode("forgot")}>{tx("Wachtwoord vergeten?", "Forgot password?")}</button>
+            <button data-testid="forgot-email" className="font-semibold text-brand" onClick={() => switchMode("forgotEmail")}>{tx("E-mailadres vergeten?", "Forgot your email?")}</button>
           </div></>}
           {mode === "forgot" && <>
             <p className="mb-2 text-sm text-muted">{tx("Vul je e-mailadres in. We sturen je een link om een nieuw wachtwoord te kiezen.", "Enter your email. We'll send you a link to choose a new password.")}</p>
-            <Button data-testid="send-reset" disabled={busy || !/^\S+@\S+\.\S+$/.test(email)} onClick={() => go(actions.resetPassword(email))}>{tx("Stuur herstellink", "Send reset link")}</Button>
-            <button className="mt-3 w-full text-center text-sm font-semibold text-brand" onClick={() => setMode("main")}>{tx("Terug naar inloggen", "Back to sign in")}</button>
+            <Captcha ref={captchaRef} onToken={setCaptchaToken} />
+            <Button data-testid="send-reset" disabled={busy || !/^\S+@\S+\.\S+$/.test(email) || captchaMissing} onClick={() => go(actions.resetPassword(email, token))}>{tx("Stuur herstellink", "Send reset link")}</Button>
+            <button className="mt-3 w-full text-center text-sm font-semibold text-brand" onClick={() => switchMode("main")}>{tx("Terug naar inloggen", "Back to sign in")}</button>
           </>}
           {mode === "forgotEmail" && <>
             <p className="mb-2 text-sm">{tx("Je gebruikersnaam is het e-mailadres waarmee je je aanmeldde. Om privacyredenen tonen we niet of een adres bij ons bekend is. Probeer dit:", "Your user ID is the email address you signed up with. For privacy we never show whether an address has an account. Try this:")}</p>
@@ -137,7 +147,7 @@ export default function LoginPage() {
               <li>{tx("Vul een adres in en kies ‘Wachtwoord vergeten?’: alleen als er een account is, komt er een mail aan.", "Enter an address and use ‘Forgot password?’: only if there is an account will an email arrive.")}</li>
               <li>{tx("Rider of restaurant? Je account is aangemaakt met het adres dat je aan Food Porter gaf. Lukt het niet, neem contact op via privacy@foodporter.nl; we checken eerst wie je bent.", "Rider or restaurant? Your account uses the address you gave Food Porter. Still stuck? Contact privacy@foodporter.nl; we verify who you are first.")}</li>
             </ul>
-            <button className="mt-1 w-full text-center text-sm font-semibold text-brand" onClick={() => setMode("main")}>{tx("Terug naar inloggen", "Back to sign in")}</button>
+            <button className="mt-1 w-full text-center text-sm font-semibold text-brand" onClick={() => switchMode("main")}>{tx("Terug naar inloggen", "Back to sign in")}</button>
           </>}
         </Card>
         {/* Only show social logins that are actually enabled in Supabase Auth (they returned a 400 error page before). */}

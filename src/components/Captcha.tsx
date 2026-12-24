@@ -1,48 +1,98 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { tx } from "@/lib/i18n";
-import { captchaMode, turnstileSiteKey } from "@/lib/captcha";
+import { captchaMode, turnstileSiteKey, TURNSTILE_ORIGIN } from "@/lib/captcha";
 
 type Props = { onToken: (token: string | null) => void };
+export type CaptchaHandle = { reset: () => void };
+
+type TurnstileApi = {
+  render: (el: HTMLElement, opts: Record<string, unknown>) => string;
+  reset: (id?: string) => void;
+  remove: (id: string) => void;
+};
+
+const SCRIPT_SRC = `${TURNSTILE_ORIGIN}/turnstile/v0/api.js?render=explicit`;
+
+function turnstileApi(): TurnstileApi | undefined {
+  return (window as unknown as { turnstile?: TurnstileApi }).turnstile;
+}
 
 /**
- * Login/sign-up captcha. Hidden when the config flag is off.
+ * Auth captcha. Hidden when the config flag is off.
  * Turnstile loads from Cloudflare when a site key is present. Mock mode is a labelled checkbox for tests.
+ * Tokens are single-use: call reset() after every Auth attempt so the next try gets a fresh token.
  */
-export function Captcha({ onToken }: Props) {
+export const Captcha = forwardRef<CaptchaHandle, Props>(function Captcha({ onToken }, ref) {
   const mode = captchaMode();
   const host = useRef<HTMLDivElement>(null);
+  const widgetId = useRef<string | null>(null);
+  const onTokenRef = useRef(onToken);
+  onTokenRef.current = onToken;
   const [checked, setChecked] = useState(false);
   const lang = typeof document !== "undefined" && document.documentElement.lang === "en" ? "en" : "nl";
+
+  useImperativeHandle(ref, () => ({
+    reset() {
+      onTokenRef.current(null);
+      if (mode === "mock") {
+        setChecked(false);
+        return;
+      }
+      const api = typeof window !== "undefined" ? turnstileApi() : undefined;
+      if (widgetId.current && api) api.reset(widgetId.current);
+    },
+  }), [mode]);
 
   useEffect(() => {
     if (mode !== "turnstile") return;
     const key = turnstileSiteKey();
     if (!key || !host.current) return;
-    const w = window as unknown as { turnstile?: { render: (el: HTMLElement, opts: Record<string, unknown>) => string; remove: (id: string) => void } };
-    let widgetId: string | null = null;
+    let cancelled = false;
     const render = () => {
-      if (!host.current || !w.turnstile) return;
-      widgetId = w.turnstile.render(host.current, {
+      if (cancelled || !host.current) return;
+      const api = turnstileApi();
+      if (!api) return;
+      if (widgetId.current) {
+        try { api.remove(widgetId.current); } catch { /* already gone */ }
+        widgetId.current = null;
+      }
+      widgetId.current = api.render(host.current, {
         sitekey: key,
         theme: "light",
         language: lang,
         appearance: "always",
-        callback: (t: string) => onToken(t),
-        "expired-callback": () => onToken(null),
-        "error-callback": () => onToken(null),
+        callback: (t: string) => onTokenRef.current(t),
+        "expired-callback": () => onTokenRef.current(null),
+        "error-callback": () => onTokenRef.current(null),
       });
     };
-    if (w.turnstile) { render(); }
-    else {
-      const s = document.createElement("script");
-      s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-      s.async = true;
-      s.onload = render;
-      document.head.appendChild(s);
+    const teardown = () => {
+      cancelled = true;
+      const api = turnstileApi();
+      if (widgetId.current && api) {
+        try { api.remove(widgetId.current); } catch { /* already gone */ }
+      }
+      widgetId.current = null;
+    };
+    if (turnstileApi()) {
+      render();
+      return teardown;
     }
-    return () => { if (widgetId && w.turnstile) w.turnstile.remove(widgetId); };
-  }, [mode, lang, onToken]);
+    let script = document.querySelector<HTMLScriptElement>(`script[src="${SCRIPT_SRC}"]`);
+    if (!script) {
+      script = document.createElement("script");
+      script.src = SCRIPT_SRC;
+      script.async = true;
+      document.head.appendChild(script);
+    }
+    script.addEventListener("load", render);
+    if (turnstileApi()) render();
+    return () => {
+      script?.removeEventListener("load", render);
+      teardown();
+    };
+  }, [mode, lang]);
 
   if (mode === "off") return null;
 
@@ -66,4 +116,4 @@ export function Captcha({ onToken }: Props) {
       <div data-testid="captcha" ref={host} />
     </div>
   );
-}
+});
